@@ -22,8 +22,19 @@ pub struct PinWindow {
     pub window: Rc<Window>,
     surface: Surface<Rc<Window>, Rc<Window>>,
     image: PinImage,
-    press_pos: Option<(i32, i32)>,
-    win_pos_at_press: Option<(i32, i32)>,
+    /// Drag anchor in logical points (global desktop space): the cursor's
+    /// position when the drag started.
+    ///
+    /// Logical points — not physical pixels — because the window's backing
+    /// scale factor can change mid-drag when the pin crosses onto a display
+    /// with a different DPI (e.g. Retina 2x -> external 1x). Physical-pixel
+    /// anchors recorded at press time go stale the moment the scale flips:
+    /// the cursor's physical position is then measured in the new scale
+    /// while the anchor is still in the old one, so the pin jumps back
+    /// toward where the drag started by the grab offset.
+    press_pos: Option<(f64, f64)>,
+    /// Window outer position (logical points) when the drag started.
+    win_pos_at_press: Option<(f64, f64)>,
     last_cursor: Option<(i32, i32)>,
     last_click: Option<Instant>,
     pointer_inside: bool,
@@ -118,6 +129,22 @@ pub fn compute_pin_screen_position(
     winit::dpi::PhysicalPosition::new(
         overlay_origin.x + selection.0 + offset,
         overlay_origin.y + selection.1 + offset,
+    )
+}
+
+/// Drag target in logical points: the window position that keeps the pin
+/// glued to the cursor, from the press anchor and the cursor's current
+/// global logical position. Pure arithmetic so the mixed-DPI crossing is
+/// covered by a unit test — unlike physical pixels, logical points don't
+/// change units when the backing scale factor flips mid-drag.
+fn drag_target(
+    win_at_press: (f64, f64),
+    press_cursor: (f64, f64),
+    cursor_now: (f64, f64),
+) -> (f64, f64) {
+    (
+        win_at_press.0 + (cursor_now.0 - press_cursor.0),
+        win_at_press.1 + (cursor_now.1 - press_cursor.1),
     )
 }
 
@@ -250,7 +277,6 @@ impl PinWindow {
     }
 
     pub fn handle_event(&mut self, event: WindowEvent) -> PinOutcome {
-        use winit::dpi::PhysicalPosition;
         use winit::event::{ElementState, MouseButton};
 
         // Windows can omit CursorMoved after re-entry at the same pixel.
@@ -300,16 +326,25 @@ impl PinWindow {
                     return PinOutcome::Closed;
                 }
                 // Single press: record drag state. We store press_pos as
-                // screen-absolute (window outer + cursor window-local) so the
-                // reference frame doesn't shift when the window moves during
-                // drag. Otherwise the cursor's window-local position changes
-                // as we move the window, causing oscillation / jitter.
+                // screen-absolute *logical points* (window outer + cursor
+                // window-local, both converted with the current scale
+                // factor) so the reference frame doesn't shift when the
+                // window moves during drag — or when its backing scale
+                // factor changes as it crosses onto another display.
+                // Otherwise the cursor's window-local position changes
+                // as we move the window, causing oscillation / jitter,
+                // and a scale flip mid-drag makes the pin jump back
+                // toward where the drag started.
+                let scale = self.window.scale_factor();
                 let outer = self
                     .window
                     .outer_position()
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .to_logical::<f64>(scale);
+                let cursor = winit::dpi::PhysicalPosition::new(cursor_local.0, cursor_local.1)
+                    .to_logical::<f64>(scale);
                 self.win_pos_at_press = Some((outer.x, outer.y));
-                self.press_pos = Some((outer.x + cursor_local.0, outer.y + cursor_local.1));
+                self.press_pos = Some((outer.x + cursor.x, outer.y + cursor.y));
                 PinOutcome::Continue
             }
             WindowEvent::MouseInput {
@@ -357,25 +392,31 @@ impl PinWindow {
                 if let (Some(press_screen), Some(win_at_press)) =
                     (self.press_pos, self.win_pos_at_press)
                 {
-                    // Compute current cursor position in screen-absolute coords
-                    // using the window's current outer position. Then derive
-                    // the drag delta from press (screen-absolute) so the math
-                    // doesn't oscillate as the window moves underneath.
+                    // Compute current cursor position in screen-absolute
+                    // *logical points* using the window's current outer
+                    // position. Then derive the drag delta from press
+                    // (screen-absolute) so the math doesn't oscillate as
+                    // the window moves underneath. Logical points throughout:
+                    // the backing scale factor can flip mid-drag when the
+                    // pin crosses onto a display with another DPI, and
+                    // physical pixels would mix two different scales.
+                    let scale = self.window.scale_factor();
                     let outer_now = self
                         .window
                         .outer_position()
-                        .unwrap_or_default();
-                    let cursor_screen = (
-                        outer_now.x + cursor_local.0,
-                        outer_now.y + cursor_local.1,
-                    );
+                        .unwrap_or_default()
+                        .to_logical::<f64>(scale);
+                    let cursor_local = position.to_logical::<f64>(scale);
+                    let cursor_screen =
+                        (outer_now.x + cursor_local.x, outer_now.y + cursor_local.y);
+                    let (new_x, new_y) = drag_target(win_at_press, press_screen, cursor_screen);
+                    // Keep the original 4-physical-px dead zone, expressed
+                    // in logical points for the current scale.
                     let dx = cursor_screen.0 - press_screen.0;
                     let dy = cursor_screen.1 - press_screen.1;
-                    if dx.abs() + dy.abs() >= 4 {
-                        let new_x = win_at_press.0 + dx;
-                        let new_y = win_at_press.1 + dy;
+                    if dx.abs() + dy.abs() >= 4.0 / scale {
                         self.window
-                            .set_outer_position(PhysicalPosition::new(new_x, new_y));
+                            .set_outer_position(winit::dpi::LogicalPosition::new(new_x, new_y));
                     }
                 }
                 PinOutcome::Continue
@@ -449,5 +490,33 @@ mod tests {
         ] {
             assert_eq!(compute_pin_screen_position(origin, selection, scale), expected);
         }
+    }
+
+    #[test]
+    fn drag_across_mixed_dpi_displays_follows_cursor() {
+        // Regression: dragging a pin from a Retina display (scale 2) onto
+        // a 1x display must keep the pin glued to the cursor. The old
+        // physical-pixel anchors recorded the press position at 2x; the
+        // moment the backing scale flipped to 1x mid-drag, the cursor's
+        // physical position was measured in the new scale while the anchor
+        // was still in the old one, so the pin jumped back toward where
+        // the drag started by the grab offset.
+        //
+        // Pin at logical (500, 300) on the 2x display; grabbed near its
+        // bottom-right corner, cursor at logical (1050, 650). Dragged to
+        // logical (2000, 650) on the 1x display: the pin belongs at
+        // (1450, 300), i.e. exactly following the cursor's delta.
+        assert_eq!(
+            drag_target((500.0, 300.0), (1050.0, 650.0), (2000.0, 650.0)),
+            (1450.0, 300.0)
+        );
+        // The old physical-pixel math, for contrast: press anchor recorded
+        // at 2x is (2100, 1300) and the window at (1000, 600); after the
+        // scale flip the cursor reads (2000, 650) in 1x physical px, so
+        // the old code placed the window at (900, -50) — 550 px left and
+        // 350 px above where it belongs, i.e. snapped back toward its
+        // original spot.
+        let old_target = (1000 + (2000 - 2100), 600 + (650 - 1300));
+        assert_eq!(old_target, (900, -50));
     }
 }
